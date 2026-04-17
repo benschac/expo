@@ -1,4 +1,4 @@
-import type { Module } from '@expo/metro/metro/DeltaBundler';
+import type { Module, ReadOnlyGraph } from '@expo/metro/metro/DeltaBundler';
 
 import { microBundle, projectRoot } from '../fork/__tests__/mini-metro';
 import {
@@ -1768,6 +1768,189 @@ describe('serializes', () => {
 
       expect(artifacts.length).toBe(1);
       expect(artifacts[0].metadata.loaderReferences).toEqual([]);
+    });
+  });
+
+  // Regression tests for https://github.com/expo/expo/pull/42245
+  // The underlying bug: loader bundles and `render.js` contain the same source
+  // files (e.g. `app/request.tsx`) but with different exports due to Babel
+  // transforms. Because Metro module IDs are derived from the file path, both
+  // bundles ended up producing the same module ID for the same route module.
+  // When the loader bundle was loaded first in a shared runtime (during SSR),
+  // the route component module definition would be overwritten by the
+  // loader-only version, causing the page to render with a Suspense fallback
+  // instead of the SSR content.
+  describe('module ID collision between loader and render bundles', () => {
+    // Helper: set `loaderReference` metadata on a module's output, mimicking
+    // what `babel-preset-expo/server-data-loaders-plugin` does during
+    // transform for modules that export a `loader` function.
+    function markAsLoaderModule(graph: ReadOnlyGraph, modulePath: string) {
+      const mod = graph.dependencies.get(modulePath);
+      if (!mod) {
+        throw new Error(`Module not found in graph: ${modulePath}`);
+      }
+      (mod.output[0].data as { loaderReference?: string }).loaderReference = modulePath;
+    }
+
+    // Helper: flip the `isLoaderBundle` custom transform option, mimicking how
+    // `MetroBundlerDevServer` configures Metro when bundling loader endpoints.
+    function markGraphAsLoaderBundle(graph: ReadOnlyGraph) {
+      (
+        graph as {
+          transformOptions: { customTransformOptions: Record<string, unknown> };
+        }
+      ).transformOptions.customTransformOptions = {
+        ...graph.transformOptions.customTransformOptions,
+        isLoaderBundle: 'true',
+      };
+    }
+
+    it(`appends +loader suffix to module IDs for modules with loaderReference when serializing a loader bundle`, async () => {
+      const serializer = createSerializerFromSerialProcessors(
+        {
+          projectRoot,
+        },
+        [],
+        null // originalSerializer
+      );
+
+      const fs = {
+        'index.js': `
+          export function loader() {
+            return { data: 'test' };
+          }
+        `,
+      };
+
+      const serial = await microBundle({ fs });
+      const [entryPoint, , graph] = serial;
+
+      markAsLoaderModule(graph, entryPoint);
+      markGraphAsLoaderBundle(graph);
+
+      const result = (await serializer(...serial)) as string;
+
+      // The module declaration and run-module statement should both use the
+      // `+loader` suffix (mini-metro's createModuleId returns the path
+      // unchanged, so we can read the module ID directly from the output).
+      expect(result).toContain('"/app/index.js+loader"');
+      expect(result).toContain('TEST_RUN_MODULE("/app/index.js+loader")');
+    });
+
+    it(`does not append +loader when serializing a non-loader bundle even if loaderReference is set`, async () => {
+      const serializer = createSerializerFromSerialProcessors(
+        {
+          projectRoot,
+        },
+        [],
+        null // originalSerializer
+      );
+
+      const fs = {
+        'index.js': `
+          export function loader() {
+            return { data: 'test' };
+          }
+          export default function Page() {
+            return null;
+          }
+        `,
+      };
+
+      const serial = await microBundle({ fs });
+      const [entryPoint, , graph] = serial;
+
+      // `loaderReference` is also set for the render bundle because the babel
+      // plugin runs regardless of bundle type - it only uses the metadata to
+      // record which modules contain loaders.
+      markAsLoaderModule(graph, entryPoint);
+      // Intentionally not marking the graph as a loader bundle.
+
+      const result = (await serializer(...serial)) as string;
+
+      expect(result).not.toContain('+loader');
+      expect(result).toContain('TEST_RUN_MODULE("/app/index.js")');
+    });
+
+    it(`only appends +loader to modules with loaderReference, not every module in a loader bundle`, async () => {
+      const serializer = createSerializerFromSerialProcessors(
+        {
+          projectRoot,
+        },
+        [],
+        null // originalSerializer
+      );
+
+      const fs = {
+        'index.js': `
+          import './foo';
+          export function loader() {
+            return { data: 'test' };
+          }
+        `,
+        'foo.js': `
+          export const foo = 'foo';
+        `,
+      };
+
+      const serial = await microBundle({ fs });
+      const [entryPoint, , graph] = serial;
+
+      // Only the entry module has `loaderReference` metadata.
+      markAsLoaderModule(graph, entryPoint);
+      markGraphAsLoaderBundle(graph);
+
+      const result = (await serializer(...serial)) as string;
+
+      // Module with `loaderReference` gets the `+loader` suffix.
+      expect(result).toContain('"/app/index.js+loader"');
+      // Module without `loaderReference` is left unchanged.
+      expect(result).toContain('"/app/foo.js"');
+      expect(result).not.toContain('"/app/foo.js+loader"');
+    });
+
+    it(`produces different module IDs for the same source file in loader and render bundles`, async () => {
+      // This is the core regression. Prior to the fix, both bundles used the
+      // same module ID ("/app/index.js") for the same source file. If the
+      // loader bundle was loaded first at runtime, its module definition
+      // (loader-only, missing the component) would be registered under that ID
+      // and any later render bundle evaluation would find no component for the
+      // route, resulting in the SSR Suspense fallback being rendered instead
+      // of the full HTML.
+      const serializer = createSerializerFromSerialProcessors(
+        {
+          projectRoot,
+        },
+        [],
+        null // originalSerializer
+      );
+
+      const fs = {
+        'index.js': `
+          export function loader() {
+            return { data: 'test' };
+          }
+          export default function Page() {
+            return null;
+          }
+        `,
+      };
+
+      const renderSerial = await microBundle({ fs });
+      markAsLoaderModule(renderSerial[2], renderSerial[0]);
+      const renderBundle = (await serializer(...renderSerial)) as string;
+
+      const loaderSerial = await microBundle({ fs });
+      markAsLoaderModule(loaderSerial[2], loaderSerial[0]);
+      markGraphAsLoaderBundle(loaderSerial[2]);
+      const loaderBundle = (await serializer(...loaderSerial)) as string;
+
+      // The render bundle uses the plain source path as the module ID.
+      expect(renderBundle).toContain('TEST_RUN_MODULE("/app/index.js")');
+      // The loader bundle uses a distinct module ID so it cannot collide with
+      // the render bundle's module definition at runtime.
+      expect(loaderBundle).toContain('TEST_RUN_MODULE("/app/index.js+loader")');
+      expect(loaderBundle).not.toContain('TEST_RUN_MODULE("/app/index.js")');
     });
   });
 });
